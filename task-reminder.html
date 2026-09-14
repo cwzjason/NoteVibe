@@ -828,6 +828,11 @@ body > .t-popup { z-index: 3000 !important; }
   color: #059669;
   border-bottom: 1px solid #A7F3D0;
 }
+.sync-banner.error {
+  background: #FEF2F2;
+  color: #B91C1C;
+  border-bottom: 1px solid #FECACA;
+}
 @keyframes slideDown {
   from { transform: translateY(-100%); }
   to   { transform: translateY(0); }
@@ -1516,7 +1521,9 @@ async function apiRequest(path, options) {
 
   var res;
   try {
-    res = await fetch(API_BASE + path, Object.assign({ method: 'GET' }, opts, { headers: headers }));
+    // no-store: a cached GET would serve one browser's data to another, or
+    // replay an outdated list instead of the current Supabase rows.
+    res = await fetch(API_BASE + path, Object.assign({ method: 'GET', cache: 'no-store' }, opts, { headers: headers }));
   } catch(e) {
     throw new Error('网络请求失败：' + (e.message || e));
   }
@@ -1532,9 +1539,11 @@ async function apiRequest(path, options) {
     var err = new Error((data && data.error) || ('请求失败 (' + res.status + ')'));
     err.status = res.status;
     if (res.status === 401) {
-      // Token expired -> clear session
+      // Token expired -> clear session and tell the app to drop its state, so a
+      // dead session can never keep serving (or writing) stale data.
       setToken('');
       localStorage.removeItem('tasktap_user');
+      try { window.dispatchEvent(new CustomEvent('tasktap:unauthorized')); } catch(e) {}
     }
     throw err;
   }
@@ -1754,6 +1763,7 @@ const LANG_PACKS = {
     taskUpdated: '任务已更新（已同步到云端）',
     taskCreated: '任务创建成功（已同步到云端）',
     taskLocalOp: '操作完成（本地模式）',
+    saveFailed: '云端保存失败，请检查网络后重试',
     taskDeleted: '任务已删除',
     taskDeletedLocal: '任务已删除（本地）',
     taskDone: '任务已完成 ✓',
@@ -1935,6 +1945,7 @@ const LANG_PACKS = {
     taskUpdated: 'Task updated (synced to cloud)',
     taskCreated: 'Task created (synced to cloud)',
     taskLocalOp: 'Done (local mode)',
+    saveFailed: 'Cloud save failed, please check your connection and retry',
     taskDeleted: 'Task deleted',
     taskDeletedLocal: 'Task deleted (local)',
     taskDone: 'Task completed ✓',
@@ -2116,6 +2127,7 @@ const LANG_PACKS = {
     taskUpdated: 'タスク更新（クラウド同期）',
     taskCreated: 'タスク作成（クラウド同期）',
     taskLocalOp: '完了（ローカルモード）',
+    saveFailed: 'クラウド保存に失敗しました。接続を確認して再試行してください',
     taskDeleted: 'タスク削除',
     taskDeletedLocal: 'タスク削除（ローカル）',
     taskDone: 'タスク完了 ✓',
@@ -2239,15 +2251,23 @@ const app = createApp({
       }
     };
 
-    const handleLogout = async function() {
-      if (!confirm(t('logoutConfirm'))) return;
+    // Drops every trace of the current session. Used by logout and by the
+    // 401 handler, so an expired session cannot keep showing stale data.
+    function forceLogout() {
+      stopSync();
       currentUser.value = null;
       isLoggedIn.value = false;
       localStorage.removeItem('tasktap_user');
       setToken('');
       tasks.value = [];
       alarms.value = [];
+      customCategories.value = [];
       syncStatus.value = 'connecting';
+    }
+
+    const handleLogout = async function() {
+      if (!confirm(t('logoutConfirm'))) return;
+      forceLogout();
       isRegistering.value = false;
       loginError.value = '';
     };
@@ -2273,13 +2293,7 @@ const app = createApp({
 
         TDesign.MessagePlugin.success(t('accountDeleted'));
         // Clear local state
-        currentUser.value = null;
-        isLoggedIn.value = false;
-        localStorage.removeItem('tasktap_user');
-        setToken('');
-        tasks.value = [];
-        alarms.value = [];
-        syncStatus.value = 'connecting';
+        forceLogout();
         isRegistering.value = false;
         loginError.value = '';
       } catch(e) {
@@ -2505,6 +2519,17 @@ const app = createApp({
     // ==================== DATA OPERATIONS (via /api/*) ====================
     // All requests are authenticated by bearer token; backend isolates per-user data
 
+    // Count of in-flight write requests (see startPolling for why it matters).
+    let pendingWrites = 0;
+    // Wraps a write request so the poller cannot roll the UI back mid-flight.
+    function trackWrite(promise) {
+      pendingWrites++;
+      return promise.then(
+        function(r) { pendingWrites--; return r; },
+        function(e) { pendingWrites--; throw e; }
+      );
+    }
+
     function currentUsername() {
       return (currentUser.value && currentUser.value.user_metadata && currentUser.value.user_metadata.username) || '';
     }
@@ -2532,7 +2557,7 @@ const app = createApp({
         createdAt: now,
         updatedAt: now
       };
-      var res = await apiAddTask(doc);
+      var res = await trackWrite(apiAddTask(doc));
       return res.data;
     }
 
@@ -2550,12 +2575,12 @@ const app = createApp({
       if (data.checkInMode !== undefined) updateData.checkInMode = data.checkInMode;
       if (data.checkInProgress !== undefined) updateData.checkInProgress = Number(data.checkInProgress);
       if (data.checkInHistory !== undefined) updateData.checkInHistory = data.checkInHistory;
-      var res = await apiUpdTask(updateData);
+      var res = await trackWrite(apiUpdTask(updateData));
       return res.data;
     }
 
     async function op_deleteTask(id) {
-      var res = await apiDelTask(id);
+      var res = await trackWrite(apiDelTask(id));
       return { deleted: id };
     }
 
@@ -2572,7 +2597,7 @@ const app = createApp({
         dismissed: false,
         triggered: false
       };
-      var res = await apiAddAlarm(doc);
+      var res = await trackWrite(apiAddAlarm(doc));
       return res.data;
     }
 
@@ -2583,12 +2608,12 @@ const app = createApp({
       if (data.time !== undefined) updateData.time = data.time;
       if (data.dismissed !== undefined) updateData.dismissed = !!data.dismissed;
       if (data.triggered !== undefined) updateData.triggered = !!data.triggered;
-      var res = await apiUpdAlarm(updateData);
+      var res = await trackWrite(apiUpdAlarm(updateData));
       return res.data;
     }
 
     async function op_deleteAlarm(id) {
-      var res = await apiDelAlarm(id);
+      var res = await trackWrite(apiDelAlarm(id));
       return { deleted: id };
     }
 
@@ -2606,7 +2631,7 @@ const app = createApp({
     async function op_addCategory(name, color) {
       var item;
       if (connMode.value === 'cloudfunc') {
-        var res = await apiAddCategory({ name: name, color: color });
+        var res = await trackWrite(apiAddCategory({ name: name, color: color }));
         item = { id: res.data.id, name: res.data.name, color: res.data.color || color, sortOrder: res.data.sortOrder || 0 };
       } else {
         item = { id: 'cat_local_' + Date.now(), name: name, color: color, sortOrder: Date.now() };
@@ -2617,7 +2642,7 @@ const app = createApp({
 
     async function op_updateCategory(id, name, color) {
       if (connMode.value === 'cloudfunc') {
-        var res = await apiUpdCategory({ id: id, name: name, color: color });
+        var res = await trackWrite(apiUpdCategory({ id: id, name: name, color: color }));
         return { id: res.data.id, name: res.data.name, color: res.data.color || color, sortOrder: res.data.sortOrder || 0 };
       }
       return null; // local mode: caller mutates the array directly
@@ -2648,14 +2673,6 @@ const app = createApp({
         c.color = color;
         saveLocalCategories();
       }
-    }
-
-    // Local fallback operations
-    function local_addTask(data) {
-      return Promise.resolve({ _id: 'local_' + Date.now() });
-    }
-    function local_addAlarm(data) {
-      return Promise.resolve({ _id: 'local_alarm_' + Date.now() });
     }
 
     // ================================================================
@@ -2700,15 +2717,37 @@ const app = createApp({
     }
 
     // ================================================================
-    //  REALTIME SYNC (polling-based)
+    //  REALTIME SYNC (polling-based). Supabase is the ONLY source of truth.
     // ================================================================
     let pollTimer = null;
     let lastTaskHash = '';
     let lastAlarmHash = '';
 
-    function computeHash(arr) {
+    // These hashes must cover EVERY mutable field. The previous version only
+    // compared id/completed/checkInProgress/dismissed, so editing a title,
+    // date, category or priority in one browser never propagated to the other
+    // one — the stale copy then overwrote the real change on the next save.
+    function computeTaskHash(arr) {
       return JSON.stringify(arr.map(function(item) {
-        return item._id + ':' + item.completed + ':' + (item.checkInProgress || 0) + ':' + (item.dismissed || '');
+        return [
+          item._id,
+          item.updatedAt || 0,
+          item.completed ? 1 : 0,
+          item.checkInProgress || 0
+        ].join(':');
+      }));
+    }
+
+    function computeAlarmHash(arr) {
+      return JSON.stringify(arr.map(function(item) {
+        return [
+          item._id,
+          item.label || '',
+          item.date || '',
+          item.time || '',
+          item.dismissed ? 1 : 0,
+          item.triggered ? 1 : 0
+        ].join(':');
       }));
     }
 
@@ -2716,12 +2755,14 @@ const app = createApp({
       if (pollTimer) clearInterval(pollTimer);
       pollTimer = setInterval(async function() {
         if (connMode.value !== 'cloudfunc') return;
+        if (pendingWrites > 0) return;
         try {
           var freshTasks = await op_loadTasks();
           var freshAlarms = await op_loadAlarms();
+          if (pendingWrites > 0) return; // a write started while we were fetching
 
-          var newTaskHash = computeHash(freshTasks);
-          var newAlarmHash = computeHash(freshAlarms);
+          var newTaskHash = computeTaskHash(freshTasks);
+          var newAlarmHash = computeAlarmHash(freshAlarms);
 
           if (newTaskHash !== lastTaskHash) {
             tasks.value = freshTasks.map(normalizeTaskFromDB);
@@ -2752,55 +2793,55 @@ const app = createApp({
       }, 5000); // Poll every 5 seconds
     }
 
+    // Stops every background sync loop. Must run on logout, otherwise the old
+    // session keeps polling and can pull another account's data into view.
+    function stopSync() {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      if (reloadTimer) { clearTimeout(reloadTimer); reloadTimer = null; }
+      lastTaskHash = '';
+      lastAlarmHash = '';
+      pendingWrites = 0;
+      connMode.value = 'local';
+    }
+
     // ================================================================
-    //  LOCAL FALLBACK
+    //  LOCAL STORAGE
+    //  Tasks and alarms are NEVER cached locally any more. A per-browser cache
+    //  under a shared key ('tr_tasks') is exactly what made two browsers show
+    //  different data: whenever the cloud call failed the stale snapshot was
+    //  loaded, and the next save pushed that snapshot back over the real rows.
+    //  Supabase is now the single source of truth.
     // ================================================================
-    function saveLocalData() {
+    function purgeLegacyTaskCache() {
       try {
-        localStorage.setItem('tr_tasks', JSON.stringify(tasks.value));
-        localStorage.setItem('tr_alarms', JSON.stringify(
-          alarms.value.map(function(a) {
-            return {
-              _id: a._id, id: a.id, label: a.label, date: a.date, time: a.time,
-              dismissed: !!a.dismissed, triggered: !!a.triggered
-            };
-          })
-        ));
+        localStorage.removeItem('tr_tasks');
+        localStorage.removeItem('tr_alarms');
       } catch(e) {}
     }
 
-    function loadLocalData() {
-      try {
-        var savedTasks = localStorage.getItem('tr_tasks');
-        if (savedTasks) tasks.value = JSON.parse(savedTasks);
-        var savedAlarms = localStorage.getItem('tr_alarms');
-        if (savedAlarms) {
-          alarms.value = JSON.parse(savedAlarms).map(function(a) {
-            return Object.assign({}, a, { ringing:false, soon:false, countdownText:'', _notified:false });
-          });
-        }
-      } catch(e) {
-        seedDemoData();
-      }
+    // Per-user key helper: anything still kept locally must be namespaced by
+    // username, otherwise two accounts on the same browser share the value.
+    function userKey(base) {
+      return base + '_' + (currentUsername() || 'anon');
     }
 
-    // Custom categories persisted locally (used as primary store in local mode,
-    // and as an offline backup in cloud mode)
+    // Custom categories: cloud is authoritative; the local copy is only a
+    // per-user offline fallback and is never used to overwrite cloud data.
     function loadLocalCategories() {
       try {
-        var raw = localStorage.getItem('tr_categories');
+        var raw = localStorage.getItem(userKey('tr_categories'));
         var arr = raw ? JSON.parse(raw) : [];
         return Array.isArray(arr) ? arr : [];
       } catch(e) { return []; }
     }
     function saveLocalCategories() {
       try {
-        localStorage.setItem('tr_categories', JSON.stringify(customCategories.value));
+        localStorage.setItem(userKey('tr_categories'), JSON.stringify(customCategories.value));
       } catch(e) {}
     }
     function loadCategoryOrder() {
       try {
-        var raw = localStorage.getItem('tr_category_order');
+        var raw = localStorage.getItem(userKey('tr_category_order'));
         var arr = raw ? JSON.parse(raw) : [];
         return Array.isArray(arr) ? arr : [];
       } catch(e) { return []; }
@@ -2812,14 +2853,14 @@ const app = createApp({
     }
     function loadCatColorOverrides() {
       try {
-        var raw = localStorage.getItem('tr_cat_color_overrides');
+        var raw = localStorage.getItem(userKey('tr_cat_color_overrides'));
         var obj = raw ? JSON.parse(raw) : {};
         return (obj && typeof obj === 'object') ? obj : {};
       } catch(e) { return {}; }
     }
     function saveCatColorOverrides() {
       try {
-        localStorage.setItem('tr_cat_color_overrides', JSON.stringify(catColorOverrides.value));
+        localStorage.setItem(userKey('tr_cat_color_overrides'), JSON.stringify(catColorOverrides.value));
       } catch(e) {}
     }
 
@@ -2850,13 +2891,13 @@ const app = createApp({
     // ==================== HELPERS ====================
     function loadCollapsedGroups() {
       try {
-        var raw = localStorage.getItem('tr_collapsed_groups');
+        var raw = localStorage.getItem(userKey('tr_collapsed_groups'));
         var arr = raw ? JSON.parse(raw) : [];
         return Array.isArray(arr) ? arr : [];
       } catch(e) { return []; }
     }
     function persistCollapsedGroups() {
-      try { localStorage.setItem('tr_collapsed_groups', JSON.stringify(collapsedGroups.value)); } catch(e) {}
+      try { localStorage.setItem(userKey('tr_collapsed_groups'), JSON.stringify(collapsedGroups.value)); } catch(e) {}
     }
     function isGroupCollapsed(key) {
       return collapsedGroups.value.indexOf(key) !== -1;
@@ -3200,37 +3241,39 @@ const app = createApp({
       var isCounter = task.checkInMode === 'counter';
       var idx = task.checkInHistory.indexOf(dateStr);
 
+      var nextHistory = task.checkInHistory.slice();
       if (idx !== -1) {
         // Remove one occurrence (for counter: removes one instance)
-        task.checkInHistory.splice(idx, 1);
+        nextHistory.splice(idx, 1);
       } else {
         // Add one occurrence
-        task.checkInHistory.push(dateStr);
+        nextHistory.push(dateStr);
       }
 
       // Recalculate progress
-      task.checkInProgress = task.checkInHistory.length;
-      if (task.checkInProgress >= task.checkInGoal) {
-        task.completed = true;
-        TDesign.MessagePlugin.success(t('taskCompleted'));
-      } else {
-        task.completed = false;
-      }
+      var nextProgress = nextHistory.length;
+      var nextCompleted = nextProgress >= task.checkInGoal;
 
       try {
         if (task._id && !String(task._id).startsWith('local_')) {
           await op_updateTask(task._id, {
-            checkInProgress: task.checkInProgress,
-            checkInHistory: task.checkInHistory,
-            completed: task.completed,
+            checkInProgress: nextProgress,
+            checkInHistory: nextHistory,
+            completed: nextCompleted,
             updatedAt: Date.now()
           });
         }
-        saveLocalData();
       } catch(e) {
         console.error('Calendar toggle failed:', e);
-        saveLocalData();
+        TDesign.MessagePlugin.error(t('saveFailed'));
+        return;
       }
+
+      // Only mutate local state once the cloud accepted the change.
+      task.checkInHistory = nextHistory;
+      task.checkInProgress = nextProgress;
+      task.completed = nextCompleted;
+      if (nextCompleted) TDesign.MessagePlugin.success(t('taskCompleted'));
     }
 
     const openAddDialog = function() {
@@ -3316,32 +3359,21 @@ const app = createApp({
           taskData.completed = false;
           taskData.createdAt = Date.now();
 
-          var res;
-          if (connMode.value === 'cloudfunc') {
-            res = await op_addTask(taskData);
-          } else {
-            res = await local_addTask(taskData);
-          }
+          // Offline creation is refused rather than faked: a 'local_' row only
+          // lives in this browser and disappears on the next cloud sync.
+          if (connMode.value !== 'cloudfunc') throw new Error('offline');
+          var res = await op_addTask(taskData);
           var newTask = normalizeTaskFromDB(Object.assign({}, taskData, { _id: res._id }));
           tasks.value.unshift(newTask);
           TDesign.MessagePlugin.success(t('taskCreated'));
         }
-        saveLocalData();
       } catch(e) {
         console.error('Task operation failed:', e);
-        // Optimistic local update as fallback
-        if (isEditing.value) {
-          var idx2 = tasks.value.findIndex(function(t) { return t._id === editingTaskDocId.value; });
-          if (idx2 !== -1) Object.assign(tasks.value[idx2], taskData);
-        } else {
-          taskData.completed = false;
-          taskData.createdAt = Date.now();
-          taskData._id = 'local_' + Date.now();
-          taskData.id = taskData._id;
-          tasks.value.unshift(Object.assign({}, taskData));
-        }
-        saveLocalData();
-        TDesign.MessagePlugin.warning(t('taskLocalOp'));
+        // Deliberately no optimistic local insert. A task that only exists in
+        // this browser vanishes on the next cloud sync, which is exactly the
+        // "my data got overwritten / disappeared" symptom we are removing.
+        TDesign.MessagePlugin.error(t('saveFailed'));
+        return; // keep the dialog open so the input is not lost
       }
       // resetForm() will be called automatically by @closed after close animation
       showAddDialog.value = false;
@@ -3355,28 +3387,27 @@ const app = createApp({
         tasks.value = tasks.value.filter(function(t) {
           return (t._id !== task._id) && (t.id !== task.id);
         });
-        saveLocalData();
         TDesign.MessagePlugin.success(t('taskDeleted'));
       } catch(e) {
         console.error('Delete failed:', e);
-        tasks.value = tasks.value.filter(function(t) {
-          return (t._id !== task._id) && (t.id !== task.id);
-        });
-        saveLocalData();
-        TDesign.MessagePlugin.success(t('taskDeletedLocal'));
+        // Keep the task: the row still exists in Supabase, so hiding it here
+        // would only make the UI disagree with the server.
+        TDesign.MessagePlugin.error(t('saveFailed'));
       }
     };
 
     const toggleTask = async function(task, checkedVal) {
+      var prevCompleted = task.completed;
       task.completed = !!checkedVal;
       try {
         if (task._id && !String(task._id).startsWith('local_')) {
           await op_updateTask(task._id, { completed: task.completed, updatedAt: Date.now() });
         }
-        saveLocalData();
       } catch(e) {
         console.error('Toggle failed:', e);
-        saveLocalData();
+        task.completed = prevCompleted;
+        TDesign.MessagePlugin.error(t('saveFailed'));
+        return;
       }
       TDesign.MessagePlugin.info(task.completed ? t('taskDone') : t('taskReopened'));
     };
@@ -3398,37 +3429,41 @@ const app = createApp({
         }
       }
 
-      if (!task.checkInHistory) task.checkInHistory = [];
-      task.checkInHistory.push(today);
-      task.checkInProgress = task.checkInHistory.length;
-      // Also keep legacy field for backward compat
-      task.checkInCount = task.checkInProgress;
-
-      if (task.checkInProgress >= task.checkInGoal) {
-        task.completed = true;
-        var prefix = isCounter ? t('checkInNth').replace('{n}', task.checkInProgress) : '';
-        TDesign.MessagePlugin.success(prefix + t('checkInGoalDone').replace('{goal}', task.checkInGoal));
-      } else {
-        var remaining = task.checkInGoal - task.checkInProgress;
-        var msg = isCounter
-          ? t('checkInCounterProgress').replace('{n}', task.checkInProgress).replace('{goal}', task.checkInGoal).replace('{r}', remaining)
-          : t('checkInSuccessDaily').replace('{n}', task.checkInProgress).replace('{r}', remaining);
-        TDesign.MessagePlugin.success(msg);
-      }
+      var nextHistory = (task.checkInHistory || []).concat([today]);
+      var nextProgress = nextHistory.length;
+      var nextCompleted = nextProgress >= task.checkInGoal;
 
       try {
         if (task._id && !String(task._id).startsWith('local_')) {
           await op_updateTask(task._id, {
-            checkInProgress: task.checkInProgress,
-            checkInHistory: task.checkInHistory,
-            completed: task.completed,
+            checkInProgress: nextProgress,
+            checkInHistory: nextHistory,
+            completed: nextCompleted,
             updatedAt: Date.now()
           });
         }
-        saveLocalData();
       } catch(e) {
         console.error('Check-in failed:', e);
-        saveLocalData();
+        TDesign.MessagePlugin.error(t('saveFailed'));
+        return;
+      }
+
+      // Apply only after the cloud accepted it, so the UI never disagrees with
+      // Supabase (a failed write used to leave a phantom check-in behind).
+      task.checkInHistory = nextHistory;
+      task.checkInProgress = nextProgress;
+      task.checkInCount = nextProgress;   // legacy field, kept for compatibility
+      task.completed = nextCompleted;
+
+      if (nextCompleted) {
+        var prefix = isCounter ? t('checkInNth').replace('{n}', nextProgress) : '';
+        TDesign.MessagePlugin.success(prefix + t('checkInGoalDone').replace('{goal}', task.checkInGoal));
+      } else {
+        var remaining = task.checkInGoal - nextProgress;
+        var msg = isCounter
+          ? t('checkInCounterProgress').replace('{n}', nextProgress).replace('{goal}', task.checkInGoal).replace('{r}', remaining)
+          : t('checkInSuccessDaily').replace('{n}', nextProgress).replace('{r}', remaining);
+        TDesign.MessagePlugin.success(msg);
       }
     };
 
@@ -3437,26 +3472,28 @@ const app = createApp({
       if (!task.checkInEnabled || task.checkInMode !== 'counter') return;
       if (!task.checkInHistory || task.checkInHistory.length === 0) return;
 
-      task.checkInHistory.pop();
-      task.checkInProgress = task.checkInHistory.length;
-      task.completed = false;
-
-      TDesign.MessagePlugin.info(t('undoCheckIn').replace('{n}', task.checkInProgress).replace('{goal}', task.checkInGoal));
+      var nextHistory = task.checkInHistory.slice(0, -1);
+      var nextProgress = nextHistory.length;
 
       try {
         if (task._id && !String(task._id).startsWith('local_')) {
           await op_updateTask(task._id, {
-            checkInProgress: task.checkInProgress,
-            checkInHistory: task.checkInHistory,
+            checkInProgress: nextProgress,
+            checkInHistory: nextHistory,
             completed: false,
             updatedAt: Date.now()
           });
         }
-        saveLocalData();
       } catch(e) {
         console.error('Undo check-in failed:', e);
-        saveLocalData();
+        TDesign.MessagePlugin.error(t('saveFailed'));
+        return;
       }
+
+      task.checkInHistory = nextHistory;
+      task.checkInProgress = nextProgress;
+      task.completed = false;
+      TDesign.MessagePlugin.info(t('undoCheckIn').replace('{n}', nextProgress).replace('{goal}', task.checkInGoal));
     };
 
     const resetForm = function() {
@@ -3483,24 +3520,17 @@ const app = createApp({
       var alarmData = { label: alarmForm.value.label.trim(), date: d, time: tm, dismissed: false, triggered: false };
 
       try {
-        var res;
-        if (connMode.value === 'cloudfunc') {
-          res = await op_addAlarm(alarmData);
-        } else {
-          res = await local_addAlarm(alarmData);
-        }
+        if (connMode.value !== 'cloudfunc') throw new Error('offline');
+        var res = await op_addAlarm(alarmData);
         var na = normalizeAlarmFromDB(Object.assign({}, alarmData, { _id: res._id }));
         alarms.value.push(na);
         sortAlarms();
         TDesign.MessagePlugin.success(t('alarmSuccess'));
       } catch(e) {
         console.error('Add alarm failed:', e);
-        alarmData._id = 'local_alarm_' + Date.now();
-        alarmData.id = alarmData._id;
-        alarms.value.push(Object.assign({}, alarmData, { ringing:false, soon:false, countdownText:'', _notified:false }));
-        sortAlarms();
-        saveLocalData();
-        TDesign.MessagePlugin.warning(t('alarmLocal'));
+        // No local-only alarm (see handleTaskConfirm) — Supabase is the only store.
+        TDesign.MessagePlugin.error(t('saveFailed'));
+        return; // keep the dialog open so the input is not lost
       }
       // resetAlarmForm() will be called automatically by @closed after close animation
       showAlarmDialog.value = false;
@@ -3508,6 +3538,7 @@ const app = createApp({
 
     const dismissAlarm = async function(alarm) {
       var isRinging = alarm.ringing && !alarm.dismissed;
+      var prevDismissed = !!alarm.dismissed;
 
       alarm.dismissed = true;
       alarm.ringing = false;
@@ -3534,16 +3565,20 @@ const app = createApp({
         }
       } catch(e) {
         log('Alarm dismiss/delete failed: ' + (e.message || e));
-        // 即使云端操作失败，也继续本地删除
+      }
+
+      if (!cloudSuccess && alarm._id && !String(alarm._id).startsWith('local_')) {
+        // Roll back instead of hiding it: the row is still live in Supabase, so
+        // removing it locally would just make it reappear on the next poll.
+        alarm.dismissed = prevDismissed;
+        TDesign.MessagePlugin.error(t('saveFailed'));
+        return;
       }
 
       // 从本地列表中移除所有已 dismissed 的闹钟
       alarms.value = alarms.value.filter(function(a) { return !a.dismissed; });
-      saveLocalData();
 
-      if (!cloudSuccess && alarm._id && !String(alarm._id).startsWith('local_')) {
-        TDesign.MessagePlugin.warning(t('alarmLocalRemoved'));
-      } else if (isRinging) {
+      if (isRinging) {
         TDesign.MessagePlugin.info(t('alarmClosed'));
       } else {
         TDesign.MessagePlugin.success(t('alarmDeleted'));
@@ -3718,13 +3753,18 @@ const app = createApp({
 
       log('Starting initialization...');
 
-      // If no saved token, fall back to local mode + show login
+      // Anything left over from the old local-cache build is dropped here so a
+      // stale snapshot can never be displayed again.
+      purgeLegacyTaskCache();
+
+      // No saved token -> show the login screen. We deliberately do NOT load a
+      // local copy: there is no local copy any more, Supabase is the only store.
       if (!getToken()) {
         log('No session token');
-        syncStatus.value = 'local';
-        loadLocalData();
-        customCategories.value = await op_loadCategories();
-        if (tasks.value.length === 0) seedDemoData();
+        syncStatus.value = 'connecting';
+        tasks.value = [];
+        alarms.value = [];
+        customCategories.value = [];
         isLoading.value = false;
         return;
       }
@@ -3796,11 +3836,17 @@ const app = createApp({
             localStorage.setItem('tasktap_seeded_' + currentUsername(), '1');
             var fresh = await op_loadTasks();
             tasks.value = fresh.map(normalizeTaskFromDB);
+            lastTaskHash = computeTaskHash(fresh);
             log('Seed complete: ' + tasks.value.length + ' tasks');
           } catch(seedErr) {
             log('Seed upload failed: ' + seedErr.message);
           }
         }
+
+        // Remember the exact cloud state, otherwise the first poll would treat
+        // everything as "changed" and re-render over freshly loaded data.
+        lastTaskHash = computeTaskHash(taskData);
+        lastAlarmHash = computeAlarmHash(alarmData);
 
         startPolling();
         showSyncBanner('已连接，数据为你的个人数据', 'success', 3000);
@@ -3809,13 +3855,33 @@ const app = createApp({
       } catch(dbErr) {
         var errMsg = dbErr.message || dbErr;
         log('DB load FAILED: ' + errMsg);
-        syncStatus.value = 'local';
-        loadLocalData();
-        customCategories.value = await op_loadCategories();
-        if (tasks.value.length === 0) seedDemoData();
-        showSyncBanner('云端暂不可用，使用本地存储', 'syncing', 5000);
+        // Never fall back to a local snapshot here. Showing a stale copy is what
+        // let one browser silently overwrite another browser's real data.
+        connMode.value = 'local';
+        syncStatus.value = 'offline';
+        tasks.value = [];
+        alarms.value = [];
+        customCategories.value = [];
+        showSyncBanner('云端数据加载失败，正在重试（不会使用本地缓存）', 'error', 0);
         isLoading.value = false;
+        scheduleReload();
       }
+    }
+
+    // Retry the cloud load until it succeeds; keeps the single-source-of-truth
+    // guarantee instead of silently switching to stale local data.
+    let reloadTimer = null;
+    function scheduleReload() {
+      if (reloadTimer) clearTimeout(reloadTimer);
+      reloadTimer = setTimeout(async function() {
+        reloadTimer = null;
+        if (!isLoggedIn.value) return;
+        try {
+          await loadAppData();
+        } catch(e) {
+          log('Reload failed: ' + e.message);
+        }
+      }, 8000);
     }
 
     // Keyboard shortcut: Toggle debug panel
@@ -3825,8 +3891,15 @@ const app = createApp({
       }
     }
 
+    function onUnauthorized() {
+      if (!isLoggedIn.value) return;
+      forceLogout();
+      showSyncBanner('登录已过期，请重新登录', 'error', 0);
+    }
+
     onMounted(function() {
       document.addEventListener('keydown', onKeyDown);
+      window.addEventListener('tasktap:unauthorized', onUnauthorized);
       requestNotificationPermission();
       initializeApp().then(function() {
         checkAlarms();
@@ -3837,17 +3910,15 @@ const app = createApp({
     onUnmounted(function() {
       if (alarmInterval) clearInterval(alarmInterval);
       if (pollTimer) clearInterval(pollTimer);
+      if (reloadTimer) clearTimeout(reloadTimer);
       document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('tasktap:unauthorized', onUnauthorized);
     });
 
-    // Local backup whenever data changes (debounced to avoid high-frequency triggers)
-    let saveTimer = null;
-    watch([tasks, alarms], function() {
-      if (saveTimer) clearTimeout(saveTimer);
-      saveTimer = setTimeout(saveLocalData, 500);
-    }, { deep: true });
+    // Custom categories still keep a per-user local copy, but it is only a
+    // read-through cache: the cloud list always wins on load.
     watch(customCategories, function() {
-      saveLocalCategories();
+      if (connMode.value === 'cloudfunc') saveLocalCategories();
     }, { deep: true });
     return {
       tasks, alarms, filter, searchQuery, categoryFilter, priorityFilter,
